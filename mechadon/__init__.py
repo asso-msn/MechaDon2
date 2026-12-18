@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 from pathlib import Path
 
@@ -21,7 +22,10 @@ class Bot(Bot):
         intents = Intents.default()
         intents.members = True
         intents.message_content = True
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
         super().__init__(
+            loop=loop,
             command_prefix=prefix,
             allowed_mentions=mentions,
             intents=intents,

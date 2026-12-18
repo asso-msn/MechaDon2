@@ -3,3 +3,4 @@ py-cord
 alembic
 sqlalchemy
 requests
+audioop-lts; python_version >= "3.13"
