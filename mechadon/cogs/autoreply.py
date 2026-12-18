@@ -68,6 +68,28 @@ class AutoreplyCog(BaseCog):
     def get_reply_aliases(guild):
         return db.session.query(ReplyAlias).filter_by(server_id=guild.id)
 
+    def resolve_reply(self, guild, name: str):
+        name = name.lower()
+        reply_db = (
+            self.get_autoreplies(guild)
+            .filter(sa.func.lower(Autoreply.trigger) == name)
+            .first()
+        )
+        if reply_db:
+            return reply_db
+        alias_db = (
+            self.get_reply_aliases(guild)
+            .filter(sa.func.lower(ReplyAlias.alias) == name)
+            .first()
+        )
+        if not alias_db:
+            return None
+        return (
+            self.get_autoreplies(guild)
+            .filter_by(trigger=alias_db.trigger)
+            .first()
+        )
+
     def get_matching_replies(self, message: Message):
         replies = {x.trigger: x for x in self.get_autoreplies(message.guild)}
         matching = {
@@ -154,11 +176,7 @@ class AutoreplyCog(BaseCog):
             db.session.commit()
             return await self.reply(context, "Removed reply alias", alias)
         trigger = unquote(trigger)
-        reply_db = (
-            self.get_autoreplies(context.guild)
-            .filter(sa.func.lower(Autoreply.trigger) == trigger.lower())
-            .first()
-        )
+        reply_db = self.resolve_reply(context.guild, trigger)
         if not reply_db:
             raise CommandError(f"No such reply {trigger}")
         action = "Updated" if alias_db else "Added"
