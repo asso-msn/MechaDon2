@@ -6,7 +6,7 @@ import requests
 import sqlalchemy as sa
 from discord import File, Message
 from discord.ext.commands import Cog, Context, command, has_permissions
-from discord.ext.commands.errors import CommandError
+from discord.ext.commands.errors import CommandError, MissingPermissions
 
 from mechadon import db
 from mechadon.cogs import BaseCog
@@ -23,13 +23,40 @@ class Autoreply(db.Base):
     random = sa.Column(sa.Integer)
 
     def matches(self, s: str):
-        s = s.lower()
-        if self.trigger.startswith("`/") and self.trigger.endswith("/`"):
-            return re.match(self.trigger[2:-2], s)
-        trigger = self.trigger.lower()
-        if not self.partial:
-            return trigger == s
-        return trigger in s.split()
+        return trigger_matches(self.trigger, s, self.partial)
+
+
+class ReplyAlias(db.Base):
+    alias = sa.Column(sa.String, nullable=False, primary_key=True)
+    server_id = sa.Column(db.Id, nullable=False, primary_key=True)
+    trigger = sa.Column(sa.String, nullable=False)
+    added_by = sa.Column(db.Id)
+
+    def matches(self, s: str):
+        return trigger_matches(self.alias, s)
+
+    def __str__(self):
+        return f"{self.alias} -> {self.trigger}"
+
+
+def trigger_matches(trigger: str, s: str, partial: bool = False):
+    s = s.lower()
+    if trigger.startswith("`/") and trigger.endswith("/`"):
+        return re.match(trigger[2:-2], s)
+    trigger = trigger.lower()
+    if not partial:
+        return trigger == s
+    return trigger in s.split()
+
+
+QUOTE_PAIRS = [('"', '"'), ("“", "”")]
+
+
+def unquote(s: str):
+    for start, end in QUOTE_PAIRS:
+        if len(s) >= 2 and s.startswith(start) and s.endswith(end):
+            return s[1:-1]
+    return s
 
 
 class AutoreplyCog(BaseCog):
@@ -37,13 +64,29 @@ class AutoreplyCog(BaseCog):
     def get_autoreplies(guild):
         return db.session.query(Autoreply).filter_by(server_id=guild.id)
 
+    @staticmethod
+    def get_reply_aliases(guild):
+        return db.session.query(ReplyAlias).filter_by(server_id=guild.id)
+
+    def get_matching_replies(self, message: Message):
+        replies = {x.trigger: x for x in self.get_autoreplies(message.guild)}
+        matching = {
+            trigger
+            for trigger, reply in replies.items()
+            if reply.matches(message.content)
+        }
+        matching.update(
+            alias.trigger
+            for alias in self.get_reply_aliases(message.guild)
+            if alias.trigger in replies and alias.matches(message.content)
+        )
+        return [replies[x] for x in replies if x in matching]
+
     @Cog.listener()
     async def on_message(self, message: Message):
         if message.author.bot:
             return
-        for reply in self.get_autoreplies(message.guild):
-            if not reply.matches(message.content):
-                continue
+        for reply in self.get_matching_replies(message):
             if reply.random:
                 if random.randint(1, reply.random) != 1:
                     continue
@@ -70,6 +113,9 @@ class AutoreplyCog(BaseCog):
             if not autoreply_db:
                 return await self.reply(context, "No such reply to delete")
             db.session.delete(autoreply_db)
+            self.get_reply_aliases(context.guild).filter_by(
+                trigger=autoreply_db.trigger
+            ).delete()
             db.session.commit()
             return await self.reply(context, "Deleted reply", name)
 
@@ -79,7 +125,7 @@ class AutoreplyCog(BaseCog):
             server_id=context.guild.id,
             text=text,
             added_by=context.author.id,
-            filter_keys=["trigger", "server"],
+            filter_keys=["trigger", "server_id"],
         )
         db.session.commit()
         await self.reply(context, "Reply", name, "added")
@@ -88,3 +134,41 @@ class AutoreplyCog(BaseCog):
     async def replies(self, context: Context):
         triggers = [x.trigger for x in self.get_autoreplies(context.guild)]
         await self.reply(context, *triggers, sep="\n")
+
+    @command()
+    async def replyalias(self, context: Context, alias=None, *, trigger=None):
+        if alias is None:
+            aliases = self.get_reply_aliases(context.guild)
+            return await self.reply_list(context, aliases)
+        if not context.author.guild_permissions.administrator:
+            raise MissingPermissions(["administrator"])
+        alias_db = self.get_reply_aliases(context.guild).filter_by(
+            alias=alias
+        ).first()
+        if trigger is None:
+            if not alias_db:
+                raise CommandError(
+                    f"Can not remove alias {alias} as it does not exist"
+                )
+            db.session.delete(alias_db)
+            db.session.commit()
+            return await self.reply(context, "Removed reply alias", alias)
+        trigger = unquote(trigger)
+        reply_db = (
+            self.get_autoreplies(context.guild)
+            .filter(sa.func.lower(Autoreply.trigger) == trigger.lower())
+            .first()
+        )
+        if not reply_db:
+            raise CommandError(f"No such reply {trigger}")
+        action = "Updated" if alias_db else "Added"
+        alias_db = db.update_or_create(
+            ReplyAlias,
+            alias=alias,
+            server_id=context.guild.id,
+            trigger=reply_db.trigger,
+            added_by=context.author.id,
+            filter_keys=["alias", "server_id"],
+        )
+        db.session.commit()
+        await self.reply(context, action, "reply alias", alias_db)

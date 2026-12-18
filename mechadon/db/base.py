@@ -8,7 +8,7 @@ class Base:
 
     @orm.declared_attr
     def __tablename__(cls):
-        return f"{str_format.camel_to_snake(cls.__name__)}s"
+        return str_format.pluralize(str_format.camel_to_snake(cls.__name__))
 
     def __repr__(self):
         if isinstance(self, type):
